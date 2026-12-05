@@ -58,6 +58,14 @@ const QR_IDLE_MS = (Number(process.env.QR_IDLE_MINUTES) || 20) * 60 * 1000;
 // idempotent, so stopping early simply means finishing later.
 const CHAT_SWEEP_BUDGET_MS = 30 * 60 * 1000;
 const MAX_CONSECUTIVE_FAILURES = 3;
+// These messages are appointment confirmations and daily reports - they are
+// only worth anything while they are current. When the client has been offline
+// a while, everything queued behind the outage flushes the instant it
+// reconnects, and recipients get a burst of stale notices about appointments
+// that have already happened. Past this age a message has missed its moment:
+// drop it and say so, rather than delivering something misleading.
+const MAX_MESSAGE_AGE_MS =
+  (Number(process.env.MAX_MESSAGE_AGE_HOURS) || 12) * 60 * 60 * 1000;
 
 // Terminal entries are history, not work. Keep them long enough to be useful
 // then drop them: queue.json is rewritten on every send, so its size is a
@@ -457,6 +465,20 @@ const flushQueue = async () => {
         );
         break;
       }
+      // Check age before spending an attempt or any browser time on it.
+      const age = Date.now() - Date.parse(item.createdAt);
+      if (Number.isFinite(age) && age > MAX_MESSAGE_AGE_MS) {
+        item.status = "failed";
+        item.failedAt = new Date().toISOString();
+        item.error = `Expired: queued ${Math.round(age / 3600000)}h ago`;
+        console.log(
+          `Expired ${item.id}: queued ${Math.round(age / 3600000)}h ago, over the ` +
+            `${MAX_MESSAGE_AGE_MS / 3600000}h limit - not sending`
+        );
+        saveQueue();
+        continue;
+      }
+
       item.attempts += 1;
       try {
         const ok = await sendEntry(item);
