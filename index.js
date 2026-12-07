@@ -66,6 +66,13 @@ const MAX_CONSECUTIVE_FAILURES = 3;
 // drop it and say so, rather than delivering something misleading.
 const MAX_MESSAGE_AGE_MS =
   (Number(process.env.MAX_MESSAGE_AGE_HOURS) || 12) * 60 * 60 * 1000;
+// PM2's max_memory_restart watches this Node process, which sits around 80MB
+// and never trips it. The memory that matters belongs to Chromium's own
+// process tree - separate processes PM2 cannot see - which reached 300MB
+// resident plus 400MB swapped after two days here, on a host with 951MB. So
+// measure the browser ourselves and recycle it when it gets too heavy.
+const BROWSER_MEM_LIMIT_MB = Number(process.env.BROWSER_MEM_LIMIT_MB) || 500;
+const MEM_CHECK_INTERVAL_MS = 10 * 60 * 1000;
 
 // Terminal entries are history, not work. Keep them long enough to be useful
 // then drop them: queue.json is rewritten on every send, so its size is a
@@ -936,6 +943,74 @@ const sweepBrowserCaches = () => {
 };
 
 app.listen(port, () => console.log("Server is Live on port " + port));
+// Chromium is a tree of a dozen processes that share a good deal of memory,
+// so summing each one's RSS counts the shared pages once per process. Prefer
+// Pss, which divides a shared page among its users and sums honestly, and
+// fall back to VmRSS where smaps_rollup is not readable. Swapped pages are
+// counted either way: they are still the working set, just somewhere slower.
+// Reads /proc, so it reports 0 anywhere that is not Linux.
+const sumKb = (text, fields) => {
+  let kb = 0;
+  for (const field of fields) {
+    const re = new RegExp(`^${field}:\\s+(\\d+) kB`, "gm");
+    let m;
+    while ((m = re.exec(text))) kb += Number(m[1]);
+  }
+  return kb;
+};
+
+const browserMemoryMb = () => {
+  let kb = 0;
+  try {
+    for (const pid of fs.readdirSync("/proc")) {
+      if (!/^\d+$/.test(pid)) continue;
+      try {
+        if (!fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").includes("puppeteer/chrome"))
+          continue;
+        let counted = 0;
+        try {
+          counted = sumKb(
+            fs.readFileSync(`/proc/${pid}/smaps_rollup`, "utf8"),
+            ["Pss", "Swap"]
+          );
+        } catch (_) {
+          counted = 0; // smaps_rollup unreadable on this kernel or for this pid
+        }
+        if (!counted) {
+          counted = sumKb(fs.readFileSync(`/proc/${pid}/status`, "utf8"), [
+            "VmRSS",
+            "VmSwap",
+          ]);
+        }
+        kb += counted;
+      } catch (_) {
+        // the process exited while we were reading it; nothing to account for
+      }
+    }
+  } catch (_) {
+    return 0; // no /proc: report nothing rather than guess
+  }
+  return Math.round(kb / 1024);
+};
+
+setInterval(() => {
+  const mb = browserMemoryMb();
+  if (!mb || mb < BROWSER_MEM_LIMIT_MB) return;
+  // Never cut off work in flight. A browser this heavy is slow, not broken,
+  // so the pending messages still have a chance; recycle once they are clear.
+  const waiting = queue.filter((q) => q.status === "pending").length;
+  if (waiting) {
+    console.warn(
+      `Browser at ${mb}MB (limit ${BROWSER_MEM_LIMIT_MB}MB), holding off: ${waiting} message(s) in flight`
+    );
+    return;
+  }
+  console.warn(
+    `Browser at ${mb}MB, over the ${BROWSER_MEM_LIMIT_MB}MB limit - restarting for a clean one`
+  );
+  process.exit(1); // PM2 restarts, and the boot sweep clears the disk caches
+}, MEM_CHECK_INTERVAL_MS);
+
 sweepBrowserCaches(); // must run before Chromium launches
 initializeClient();
 
