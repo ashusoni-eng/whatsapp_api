@@ -373,6 +373,22 @@ const resolveGroupId = async (name) => {
 };
 
 // Build the actual WhatsApp payload for an entry and send it.
+// Sniff the decoded head of a base64 payload for an HTML document. 128 base64
+// characters is 96 bytes - past any leading whitespace or BOM, and far short
+// of decoding an entire file to look at its first line.
+const looksLikeHtml = (b64) => {
+  try {
+    const head = Buffer.from(String(b64 || "").slice(0, 128), "base64")
+      .toString("latin1")
+      .replace(/^\uFEFF/, "")
+      .trimStart()
+      .toLowerCase();
+    return head.startsWith("<!doctype html") || head.startsWith("<html");
+  } catch (_) {
+    return false; // unreadable payload is not our call to make here
+  }
+};
+
 const sendEntry = async (item) => {
   // A group addressed by name is resolved here rather than at enqueue time —
   // the lookup needs a ready client, and the queue is what waits for one.
@@ -403,12 +419,19 @@ const sendEntry = async (item) => {
     const media = await MessageMedia.fromUrl(item.fileUrl);
 
     // A single-page app answers a missing asset with its own index.html and a
-    // 200, so the download "succeeds" and hands back markup. The override
-    // below judges type by file extension, so that HTML gets relabelled as a
-    // PNG and sent - and WhatsApp rejects it with an error minified to "t",
-    // five retries and one undelivered message later. The text is the part
-    // that carries the information, so send it rather than nothing.
-    if (/^text\/html/i.test(media.mimetype || "")) {
+    // 200, so the download "succeeds" and hands back markup. WhatsApp then
+    // rejects it with an error minified to "t", five retries and one
+    // undelivered message later.
+    //
+    // media.mimetype cannot be used to catch this. MessageMedia.fromUrl takes
+    // the type from the URL's file extension and only consults the response's
+    // Content-Type when the extension yields nothing:
+    //     let mimetype = mime.getType(pUrl.pathname);
+    //     if (!mimetype) mimetype = res.mime;
+    // For a path ending .jpg it therefore reports image/jpeg however the
+    // server actually answered, and the real text/html is discarded before we
+    // ever see it. Read the bytes instead - they cannot lie about themselves.
+    if (looksLikeHtml(media.data)) {
       console.warn(
         `${item.id}: ${item.fileUrl} served HTML, not a file - sending text only`
       );
