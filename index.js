@@ -71,8 +71,15 @@ const MAX_MESSAGE_AGE_MS =
 // process tree - separate processes PM2 cannot see - which reached 300MB
 // resident plus 400MB swapped after two days here, on a host with 951MB. So
 // measure the browser ourselves and recycle it when it gets too heavy.
-const BROWSER_MEM_LIMIT_MB = Number(process.env.BROWSER_MEM_LIMIT_MB) || 500;
+// A freshly booted browser measures ~750MB here, because the boot itself is
+// heavy enough to push pages into swap and they are counted. The failure
+// state was 1093MB. The limit has to sit above a healthy boot or the watchdog
+// restarts a perfectly good browser, which is worse than the leak it guards
+// against. Ignore the first half hour for the same reason: that is the boot
+// spike draining, not a browser growing.
+const BROWSER_MEM_LIMIT_MB = Number(process.env.BROWSER_MEM_LIMIT_MB) || 850;
 const MEM_CHECK_INTERVAL_MS = 10 * 60 * 1000;
+const MEM_GRACE_MS = 30 * 60 * 1000;
 
 // Terminal entries are history, not work. Keep them long enough to be useful
 // then drop them: queue.json is rewritten on every send, so its size is a
@@ -994,6 +1001,7 @@ const browserMemoryMb = () => {
 };
 
 setInterval(() => {
+  if (process.uptime() * 1000 < MEM_GRACE_MS) return; // still settling after boot
   const mb = browserMemoryMb();
   if (!mb || mb < BROWSER_MEM_LIMIT_MB) return;
   // Never cut off work in flight. A browser this heavy is slow, not broken,
