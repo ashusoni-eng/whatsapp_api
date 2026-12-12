@@ -27,7 +27,41 @@ const QUEUE_FILE = path.join(__dirname, "queue.json");
 const READY_TIMEOUT_MS = (Number(process.env.READY_TIMEOUT_SEC) || 360) * 1000;
 const DISK_CACHE_BYTES = 100 * 1024 * 1024; // cap Chromium's disk caches
 const PROTOCOL_TIMEOUT_MS = 240 * 1000; // puppeteer default is 180s
-const FLUSH_INTERVAL_MS = 30 * 1000; // periodically retry pending messages
+// Sends are paced, so a tick that finds nothing due costs a filter over the
+// queue and nothing else. Checking often keeps the real gap close to the
+// intended one instead of rounding it up to the tick.
+const FLUSH_INTERVAL_MS = 10 * 1000;
+
+/* ------------------- SEND PACING ------------------- */
+// WhatsApp does not publish a rate limit; what gets a number restricted is
+// looking like a bot. Firing a burst of identical messages the moment a
+// morning OPD fills up is exactly that shape. Pace them.
+//
+// The gap is sized from this clinic's own booking data: the 11:30 IST peak
+// runs ~26 bookings/hour and a busier doctor is estimated near 33/hour. A 60s
+// gap serves 60/hour, so roughly half the capacity is spare - which matters,
+// because arrivals are bursty (a quarter of bookings land within 22s of the
+// previous one) and queue latency climbs steeply once utilisation gets close
+// to full. A 90s gap would serve 40/hour: still above the average, but at
+// ~82% utilisation, where a single stall turns into reminders arriving after
+// the appointment.
+const SEND_GAP_MS = (Number(process.env.SEND_GAP_SECONDS) || 60) * 1000;
+// A fixed interval is itself a signature - nothing human sends on a
+// metronome - so vary each gap by up to this fraction, either way.
+const SEND_JITTER = 0.4;
+// Never go below this, however far behind we fall.
+const SEND_GAP_FLOOR_MS = (Number(process.env.SEND_GAP_FLOOR_SECONDS) || 30) * 1000;
+// Past this backlog, start closing the gap: a reminder that arrives after the
+// appointment is worth nothing, so being a little faster beats being late.
+const SEND_BACKLOG_TIGHTEN = Number(process.env.SEND_BACKLOG_TIGHTEN) || 20;
+
+// Local hours, not server UTC - this is about when a patient's phone buzzes.
+const SEND_TZ = process.env.SEND_TZ || "Asia/Kolkata";
+const SEND_WINDOW_START_HOUR = Number(process.env.SEND_WINDOW_START_HOUR ?? 8);
+const SEND_WINDOW_END_HOUR = Number(process.env.SEND_WINDOW_END_HOUR ?? 21);
+
+// Guards against the backend posting the same thing twice.
+const DEDUPE_WINDOW_MS = 10 * 60 * 1000;
 const MAX_ATTEMPTS = 5;
 // One sick send costs up to PROTOCOL_TIMEOUT_MS. Without a budget a single
 // flush pass walks the whole backlog at that price - 19 pending messages meant
@@ -57,6 +91,9 @@ const QR_IDLE_MS = (Number(process.env.QR_IDLE_MINUTES) || 20) * 60 * 1000;
 // browser, and let the remainder fall to the following pass - the work is
 // idempotent, so stopping early simply means finishing later.
 const CHAT_SWEEP_BUDGET_MS = 30 * 60 * 1000;
+// Stand down this far ahead of a due send, so a deletion in progress cannot
+// make it late.
+const CHAT_SWEEP_YIELD_MS = 5 * 1000;
 const MAX_CONSECUTIVE_FAILURES = 3;
 // These messages are appointment confirmations and daily reports - they are
 // only worth anything while they are current. When the client has been offline
@@ -226,6 +263,23 @@ const pruneQueue = () => {
 };
 
 const enqueue = (entry) => {
+  // The backend sometimes posts the same notification twice. Delivering a
+  // patient the same message twice reads as spam, and recipient reports - not
+  // send rate - are what actually gets a number restricted.
+  const duplicate = queue.find(
+    (q) =>
+      q.status === "pending" &&
+      q.formatnum === entry.formatnum &&
+      q.groupName === entry.groupName &&
+      q.message === entry.message &&
+      q.fileUrl === entry.fileUrl &&
+      Date.now() - Date.parse(q.createdAt) < DEDUPE_WINDOW_MS
+  );
+  if (duplicate) {
+    console.log(`Duplicate of queued ${duplicate.id}; not queueing it again`);
+    return duplicate;
+  }
+
   const item = {
     id: Date.now() + "-" + Math.random().toString(36).slice(2, 8),
     status: "pending",
@@ -490,12 +544,77 @@ const isFatalBrowserError = (msg = "") =>
 // still look "ready" while every send fails. Read by Healthixio to pick a sender.
 const sendStats = { lastOkAt: null, lastFailAt: null, lastError: null, failStreak: 0 };
 
+/* ------------------- PACING STATE ------------------- */
+let lastSentAt = 0; // real sends only; a dropped or expired entry costs nothing
+let currentGapMs = SEND_GAP_MS;
+
+// Reading the hour in a named zone rather than doing offset arithmetic, so
+// this stays correct wherever the server happens to be set.
+const localHour = () => {
+  try {
+    return Number(
+      new Intl.DateTimeFormat("en-GB", {
+        timeZone: SEND_TZ,
+        hour: "numeric",
+        hour12: false,
+      }).format(new Date())
+    );
+  } catch (_) {
+    return null; // unknown zone: fall through to sending rather than stalling
+  }
+};
+
+const inSendWindow = () => {
+  const h = localHour();
+  if (h === null) return true;
+  return SEND_WINDOW_START_HOUR <= SEND_WINDOW_END_HOUR
+    ? h >= SEND_WINDOW_START_HOUR && h < SEND_WINDOW_END_HOUR
+    : h >= SEND_WINDOW_START_HOUR || h < SEND_WINDOW_END_HOUR; // window wraps midnight
+};
+
+const pickGapMs = (backlog) => {
+  let base = SEND_GAP_MS;
+  if (backlog > SEND_BACKLOG_TIGHTEN) {
+    // Shed 2s of gap per message past the threshold, down to the floor.
+    base = Math.max(
+      SEND_GAP_FLOOR_MS,
+      SEND_GAP_MS - (backlog - SEND_BACKLOG_TIGHTEN) * 2000
+    );
+  }
+  const jittered = base * (1 + (Math.random() * 2 - 1) * SEND_JITTER);
+  return Math.max(SEND_GAP_FLOOR_MS, Math.round(jittered));
+};
+
+// Milliseconds until the next send is allowed; 0 means now.
+const sendDueIn = () => Math.max(0, lastSentAt + currentGapMs - Date.now());
+
+// An appointment reminder is worthless once the appointment has passed. A
+// daily report is just as good an hour later, so it waits.
+const priorityOf = (item) => {
+  if (item.priority === "high") return 0;
+  if (item.priority === "low") return 2;
+  const m = item.message || "";
+  if (/appointment/i.test(m)) return 0;
+  if (/daily\s*(report|summary)/i.test(m)) return 2;
+  return 1;
+};
+
 let flushing = false;
 const flushQueue = async () => {
   if (flushing || !client.isReady) return;
   flushing = true;
   try {
-    const pending = queue.filter((q) => q.status === "pending");
+    if (!inSendWindow()) {
+      return; // outside local sending hours; everything keeps until morning
+    }
+    // Order by what cannot wait, then oldest first inside each lane.
+    const pending = queue
+      .filter((q) => q.status === "pending")
+      .sort(
+        (a, b) =>
+          priorityOf(a) - priorityOf(b) ||
+          Date.parse(a.createdAt) - Date.parse(b.createdAt)
+      );
     const startedAt = Date.now();
     let consecutiveFailures = 0;
     for (const item of pending) {
@@ -519,6 +638,11 @@ const flushQueue = async () => {
         saveQueue();
         continue;
       }
+
+      // Pace. Leave the rest pending rather than sleeping here: the tick comes
+      // round every 10s, and holding the flush lock would block the chat sweep
+      // and the liveness checks for no reason.
+      if (sendDueIn() > 0) break;
 
       item.attempts += 1;
       try {
@@ -564,6 +688,14 @@ const flushQueue = async () => {
           break;
         }
       }
+      // Advance the clock for anything that actually reached WhatsApp, a
+      // failed attempt included - the traffic is what is being paced, not the
+      // successes. Entries dropped before sendEntry never get here, so an
+      // expired or deduplicated message costs no time.
+      lastSentAt = Date.now();
+      currentGapMs = pickGapMs(
+        queue.filter((q) => q.status === "pending").length
+      );
       saveQueue();
     }
     pruneQueue();
@@ -653,8 +785,13 @@ const runChatSweep = async () => {
     // holds the browser long enough to time a send out, so the moment real
     // work shows up, stand down. The unswept chats keep until the next cycle;
     // a late report does not keep.
+    //
+    // "Work" means a send that is actually due. Now that sends are paced there
+    // is nearly always something pending during clinic hours, and yielding on
+    // that alone would mean the sweep never ran again - the IndexedDB growth
+    // it exists to stop would come straight back.
     const waiting = queue.filter((q) => q.status === "pending").length;
-    if (waiting) {
+    if (waiting && sendDueIn() <= CHAT_SWEEP_YIELD_MS) {
       console.log(
         `Chat sweep: yielding to ${waiting} pending message(s) after ${swept}/${stale.length}`
       );
@@ -875,6 +1012,9 @@ app.get("/health", (req, res) => {
     pending: queue.filter((q) => q.status === "pending").length,
     failed: queue.filter((q) => q.status === "failed").length,
     uptime: process.uptime(),
+    nextSendInSec: Math.round(sendDueIn() / 1000),
+    gapSec: Math.round(currentGapMs / 1000),
+    sendWindow: inSendWindow() ? "open" : "closed",
     lastOkAt: sendStats.lastOkAt,
     lastFailAt: sendStats.lastFailAt,
     lastError: sendStats.lastError,
