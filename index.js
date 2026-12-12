@@ -588,6 +588,25 @@ const pickGapMs = (backlog) => {
 // Milliseconds until the next send is allowed; 0 means now.
 const sendDueIn = () => Math.max(0, lastSentAt + currentGapMs - Date.now());
 
+// Quiet hours exist so a patient's phone does not buzz at midnight - an
+// unexpected late message is what gets blocked and reported, and recipient
+// reports are what restrict a number. Daily reports are a different audience:
+// they go to the clinics themselves, who asked for them and expect them
+// overnight. Nobody blocks a report they are paying for, so the risk quiet
+// hours protect against is not present and they send around the clock.
+// Pacing still applies - a burst is a burst whoever receives it.
+// Separator is deliberately loose: these arrive as "Daily Report for ...",
+// "Daily-Summary-2026-12-12" and "Daily_Report" depending on which backend
+// path produced them, and matching only the spaced form silently drops a
+// report into the wrong lane.
+const DAILY_REPORT_RE = /daily[\s_-]*(report|summary)/i;
+
+const quietHoursExempt = (item) => {
+  if (item.anytime === true) return true;
+  return DAILY_REPORT_RE.test(item.message || "") ||
+    DAILY_REPORT_RE.test(item.pdfName || "");
+};
+
 // An appointment reminder is worthless once the appointment has passed. A
 // daily report is just as good an hour later, so it waits.
 const priorityOf = (item) => {
@@ -595,7 +614,7 @@ const priorityOf = (item) => {
   if (item.priority === "low") return 2;
   const m = item.message || "";
   if (/appointment/i.test(m)) return 0;
-  if (/daily\s*(report|summary)/i.test(m)) return 2;
+  if (DAILY_REPORT_RE.test(m) || DAILY_REPORT_RE.test(item.pdfName || "")) return 2;
   return 1;
 };
 
@@ -604,12 +623,14 @@ const flushQueue = async () => {
   if (flushing || !client.isReady) return;
   flushing = true;
   try {
-    if (!inSendWindow()) {
-      return; // outside local sending hours; everything keeps until morning
-    }
+    // Outside local sending hours only the exempt traffic moves; everything
+    // addressed to a patient keeps until morning.
+    const windowOpen = inSendWindow();
     // Order by what cannot wait, then oldest first inside each lane.
     const pending = queue
-      .filter((q) => q.status === "pending")
+      .filter(
+        (q) => q.status === "pending" && (windowOpen || quietHoursExempt(q))
+      )
       .sort(
         (a, b) =>
           priorityOf(a) - priorityOf(b) ||
