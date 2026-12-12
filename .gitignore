@@ -21,3 +21,6 @@ npm-debug.log*
 
 # OS
 .DS_Store
+
+# Ad-hoc backups taken on the server before a hand edit
+*.bak-*

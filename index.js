@@ -486,6 +486,10 @@ const isFatalBrowserError = (msg = "") =>
     msg
   );
 
+// Outcome of real sends, for /health: a restricted or logged-out account can
+// still look "ready" while every send fails. Read by Healthixio to pick a sender.
+const sendStats = { lastOkAt: null, lastFailAt: null, lastError: null, failStreak: 0 };
+
 let flushing = false;
 const flushQueue = async () => {
   if (flushing || !client.isReady) return;
@@ -523,12 +527,17 @@ const flushQueue = async () => {
           item.status = "sent";
           item.sentAt = new Date().toISOString();
           consecutiveFailures = 0;
+          sendStats.lastOkAt = item.sentAt;
+          sendStats.failStreak = 0;
           console.log(`Sent queued message ${item.id} to ${item.formatnum}`);
         } else {
           console.log(`Dropping ${item.id}: ${item.error}`);
         }
       } catch (err) {
         item.error = err.message;
+        sendStats.lastFailAt = new Date().toISOString();
+        sendStats.lastError = String(err.message || "").slice(0, 200);
+        sendStats.failStreak += 1;
         if (isFatalBrowserError(err.message)) {
           // The browser tab is gone. Don't waste retries — keep this message
           // pending (roll back the attempt) and exit so PM2 restarts fresh.
@@ -866,6 +875,10 @@ app.get("/health", (req, res) => {
     pending: queue.filter((q) => q.status === "pending").length,
     failed: queue.filter((q) => q.status === "failed").length,
     uptime: process.uptime(),
+    lastOkAt: sendStats.lastOkAt,
+    lastFailAt: sendStats.lastFailAt,
+    lastError: sendStats.lastError,
+    failStreak: sendStats.failStreak,
   });
 });
 
