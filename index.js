@@ -95,6 +95,15 @@ const CHAT_SWEEP_BUDGET_MS = 30 * 60 * 1000;
 // make it late.
 const CHAT_SWEEP_YIELD_MS = 5 * 1000;
 const MAX_CONSECUTIVE_FAILURES = 3;
+// isFatalBrowserError enumerates the breakages we have already met. That list
+// is always one behind: today's outage was "[comms] sendIq called before
+// startComms", which it had never heard of, so the client reported ready for
+// three hours while 95 sends in a row failed. Rather than add another string
+// to the list, treat a long run of failures as its own symptom - whatever the
+// message says, a client that cannot send anything is not working.
+// Set above MAX_ATTEMPTS so one genuinely bad message (a broken media URL,
+// say) exhausting its retries cannot trip it on its own.
+const MAX_FAIL_STREAK = Number(process.env.MAX_FAIL_STREAK) || 10;
 // These messages are appointment confirmations and daily reports - they are
 // only worth anything while they are current. When the client has been offline
 // a while, everything queued behind the outage flushes the instant it
@@ -698,6 +707,18 @@ const flushQueue = async () => {
         } else {
           console.warn(`Send failed for ${item.id} (attempt ${item.attempts}), will retry:`, err.message);
         }
+        // Nothing is getting through. Restart rather than keep a client that
+        // looks healthy and is not: the session on disk is usually still good,
+        // so a fresh browser normally comes straight back without a QR.
+        if (sendStats.failStreak >= MAX_FAIL_STREAK) {
+          saveQueue();
+          console.error(
+            `${sendStats.failStreak} sends failed in a row (last: ${sendStats.lastError}). ` +
+              `Restarting - the client reports ready but cannot send.`
+          );
+          process.exit(1);
+        }
+
         // A bad number fails on its own; the browser being unwell fails every
         // message in a row. Treat a run of failures as the latter and stop,
         // rather than paying the timeout again for each message behind it.
